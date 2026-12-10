@@ -19,3 +19,22 @@ C++20、AArch64 NEON（其他架构使用标量回退）、POSIX 守卫页，无
 
 `reduce_many` 增加同一底层数组上的多视图顺序调用，逐视图核对边界和返回结果；当前不支持输入输出重叠写回或并行批量任务。
 `make batch-bench` 对 128 个重叠视图核对双精度参考后测量批量耗时。
+
+## 稳定指数权重归一化（softmax）
+
+`src/softmax.cpp` 在只返回总和的归约之上提供 `softmax(span<const float>) -> vector<double>`：
+
+- **空输入**返回空 `vector`；非空输出按构造总和为 1（测试阈值 1e-10）。
+- **不溢出**：按 1024 元素分块，块内先求块最大值再算 `exp(x − 块max)`，所有指数 ≤ 0；块间按最大值差异 rescale 合并（`src/softmax.cpp` 的 `merge_chunk`），尾段并入时对旧总和乘 `exp(旧max − 新max)`，强负值只下溢为 0，不丢失总量。
+- **强负值正确性**：输出阶段用 `exp(x − max) / sum` 而非 `exp(x − (max + log sum))`；后者在 max 强负（如 −1e30）时 `log(sum)` 会被加法吞没，使全部权重塌缩为 1。
+- **失败边界**：NaN、+inf、−inf 在分配结果缓冲前抛 `std::invalid_argument`，报错带全局下标（含跨块下标）。
+- **驻留**：除输入外只持有返回的一份 `double` 结果数组；块状态是标量。`tests/softmax_test.cpp` 重写全局 `operator new/delete`，断言峰值额外驻留块数 ≤ 1。
+- **守卫页**：末元素紧贴 `PROT_NONE` 页（长度覆盖 `page/4` 容量上限），任何整向量越界读取都会使进程失败；逐元素标量访问保证只触达有效位置。
+
+参考与核对分三层：
+
+1. `softmax_reference_f64`：进程内双精度逐元素两遍参考（求 max → 求和 → 逐元素除）。
+2. `tools/softmax_hp_check.py`：与 C++ 无共享代码的独立参考，用 Python `decimal` 80 位精度做两遍 softmax，经十六进制浮点 stdin 协议（`src/softmax_driver.cpp`）逐位置核对生产路径和 f64 参考；覆盖强负值、相邻 ulp 的近乎相等大值（含 FLT_MAX）、1024 块边界与升降最大值的多块合并，以及全部非有限输入的拒绝路径。以 `python3 -I` 运行。
+3. `make softmax-bench`：在 15 到 4M 长度上先逐位置核对 f64 参考再测端到端耗时，对照逐元素两遍参考；两条路径均约 3.2–3.5 ns/元素，分块路径的合并开销约 3–6%，`exp` 为主导成本。
+
+`make check` 现在依次运行原归约测试、softmax 单元/驻留/守卫页测试和高精度交叉校验。
